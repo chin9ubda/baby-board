@@ -1770,6 +1770,111 @@
 (function () {
   'use strict';
 
+  /* ---------------- 노션 [현재 상태] 행 (진행 중 수유·수면·프로필) 규격 v1 ----------------
+     노션 「성장일기」 DB 안의 고정 행 하나(제목 '[현재 상태]', 원본ID 'live:state', 구분·날짜 비움):
+       메모(rich_text) = {"v":1,"updatedAt":<epoch ms>,"updatedAtIso":"...","activeFeed":{...}|null,
+                          "activeSleep":{"date":"YYYY-MM-DD","entry":{...}}|null,
+                          "profileHash":"...","profileLen":N,"profileChunks":K}
+       세부(rich_text) = 사람이 읽는 한 줄 요약
+       본문 code 블록  = 프로필(haena_profile 원문 문자열)을 1800자 이하 청크로 나눠 순서대로 저장
+     앱이 열릴 때 window.initialData.live(=/api/load) 를 먼저 반영하고, 이어서 GET api/live-state 로 최신 상태를
+     확인한다. 진행 중 수유·수면·프로필이 바뀌면 POST api/live-state 로 조용히 밀어 올린다(화면은 막지 않는다). */
+  var LIVE_KEY = 'haena_live_at';          // 로컬 상태가 마지막으로 바뀐 시각(ms) — 원격 updatedAt 과 비교
+  var LIVE_DIRTY_KEY = 'haena_live_dirty'; // 아직 노션에 못 올린 로컬 변경이 있으면 '1'
+  var LIVE_FEED_KEY = 'haena_active_feed';
+
+  function liveRawGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function liveRawSet(k, s) { try { localStorage.setItem(k, s); } catch (e) {} }
+  function liveRawDel(k) { try { localStorage.removeItem(k); } catch (e) {} }
+
+  // haena_day_* 배열에서 아직 끝나지 않은(end 없는) 수면 항목
+  function liveOpenSleepFrom(arr) {
+    if (!Array.isArray(arr)) return null;
+    for (var i = arr.length - 1; i >= 0; i--) {
+      var e = arr[i];
+      if (e && e.kind === 'sleep' && e.start && !e.end) return e;
+    }
+    return null;
+  }
+
+  // 서버 [현재 상태] 문서(live)를 로컬 저장값에 반영한다.
+  // isBoot=true 면 페이지 첫 렌더 전(프로필을 읽기 전)에 부른다. 최신 판단은 updatedAt 비교.
+  function liveApply(live, isBoot) {
+    var res = { applied: false, feed: false, sleep: false, profile: false };
+    if (!live || typeof live !== 'object') return res;
+    var at = Number(live.updatedAt);
+    if (!isFinite(at) || at <= 0) return res;
+    var localAt = Number(liveRawGet(LIVE_KEY)) || 0;
+    if (at <= localAt) return res;
+    res.applied = true;
+    // 진행 중 수유
+    var nextAct = (live.activeFeed && typeof live.activeFeed === 'object') ? JSON.stringify(live.activeFeed) : null;
+    var curAct = liveRawGet(LIVE_FEED_KEY);
+    if ((nextAct || null) !== (curAct || null)) {
+      if (nextAct) liveRawSet(LIVE_FEED_KEY, nextAct); else liveRawDel(LIVE_FEED_KEY);
+      res.feed = true;
+    }
+    // 진행 중 수면 — haena_day_<date> 배열에 end 없는 sleep 항목으로 저장
+    var sl = live.activeSleep;
+    if (sl && typeof sl === 'object' && sl.date && sl.entry && typeof sl.entry === 'object' && sl.entry.start) {
+      var dayKey = 'haena_day_' + sl.date;
+      var arr = [];
+      try { arr = JSON.parse(liveRawGet(dayKey) || '[]'); } catch (e) { arr = []; }
+      if (!Array.isArray(arr)) arr = [];
+      var kept = [];
+      var same = false;
+      var hadOpen = false;
+      for (var i2 = 0; i2 < arr.length; i2++) {
+        var oe = arr[i2];
+        if (!oe) continue;
+        if (oe.id === sl.entry.id) {
+          if (JSON.stringify(oe) === JSON.stringify(sl.entry) && oe.kind === 'sleep' && oe.start && !oe.end) same = true;
+          continue; // 같은 id 는 sl.entry 로 다시 넣는다
+        }
+        if (oe.kind === 'sleep' && oe.start && !oe.end) { hadOpen = true; continue; }
+        kept.push(oe);
+      }
+      if (!same || hadOpen) {
+        kept.push(sl.entry);
+        liveRawSet(dayKey, JSON.stringify(kept));
+        res.sleep = true;
+      }
+    } else if (sl === null || typeof sl === 'undefined') {
+      // 원격에 진행 중 수면이 없다 → 로컬에 남아 있는 끝나지 않은 수면 항목을 정리
+      var dkeys = [];
+      try { for (var q = 0; q < localStorage.length; q++) { var kk = localStorage.key(q); if (kk && kk.indexOf('haena_day_') === 0) dkeys.push(kk); } } catch (e) {}
+      for (var q2 = 0; q2 < dkeys.length; q2++) {
+        var dk = dkeys[q2];
+        var dayArr = null;
+        try { dayArr = JSON.parse(liveRawGet(dk) || 'null'); } catch (e) {}
+        if (!Array.isArray(dayArr)) continue;
+        var left = [];
+        var removed = false;
+        for (var r = 0; r < dayArr.length; r++) {
+          var it = dayArr[r];
+          if (it && it.kind === 'sleep' && it.start && !it.end) { removed = true; continue; }
+          left.push(it);
+        }
+        if (removed) { liveRawSet(dk, JSON.stringify(left)); res.sleep = true; }
+      }
+    }
+    // 프로필(원문 문자열)
+    if (typeof live.profile === 'string' && live.profile && live.profile !== liveRawGet('haena_profile')) {
+      liveRawSet('haena_profile', live.profile);
+      res.profile = true;
+    }
+    liveRawSet(LIVE_KEY, String(at));
+    return res;
+  }
+
+  // 앱이 마지막으로 저장해 둔 /api/load 응답(window.initialData)의 live 를 첫 렌더 전에 반영
+  (function liveBootApply() {
+    try {
+      var d = (typeof window !== 'undefined' && window && window.initialData) ? window.initialData : null;
+      if (d && d.live && typeof d.live === 'object') liveApply(d.live, true);
+    } catch (e) {}
+  })();
+
   /* ---------------- basics ---------------- */
   // 보드 설정(아기 이름·생일·병원·청구·접종 일정·팁 문구)은 페이지가 아니라 저장값(haena_profile)에서 읽는다.
   // 퍼블릭에 올려도 개인정보가 남지 않도록 index.html 에는 기본값만 둔다.
@@ -2312,13 +2417,19 @@
       var oldVal = null, ok = false;
       try { var ov = localStorage.getItem(k); oldVal = ov ? JSON.parse(ov) : null; } catch (e) {}
       try { localStorage.setItem(k, JSON.stringify(v)); ok = true; } catch (e) {}
-      if (ok) { try { syncOnSet(k, oldVal, v); } catch (e) { syncLog('hook error', e); } }
+      if (ok) {
+        try { syncOnSet(k, oldVal, v); } catch (e) { syncLog('hook error', e); }
+        try { liveOnSet(k, oldVal, v); } catch (e) { syncLog('live hook error', e); }
+      }
     },
     del: function (k) {
       var oldVal = null, ok = false;
       try { var ov = localStorage.getItem(k); oldVal = ov ? JSON.parse(ov) : null; } catch (e) {}
       try { localStorage.removeItem(k); ok = true; } catch (e) {}
-      if (ok) { try { syncOnDel(k, oldVal); } catch (e) { syncLog('hook error', e); } }
+      if (ok) {
+        try { syncOnDel(k, oldVal); } catch (e) { syncLog('hook error', e); }
+        try { liveOnDel(k, oldVal); } catch (e) { syncLog('live hook error', e); }
+      }
     },
     keys: function () {
       var out = [];
@@ -2330,6 +2441,160 @@
     get: function (k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } },
     set: function (k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
   };
+
+  /* ---------------- 노션 [현재 상태] 주고받기 (위 규격 v1) ---------------- */
+  var livePushBusy = false, livePushAgain = false, liveProfileDirty = false;
+  var liveRemoteProfile = null, liveRemoteAt = 0, liveRemoteKnown = false;
+
+  function liveDisabled() {
+    try {
+      var d = (typeof window !== 'undefined' && window) ? window.initialData : null;
+      return !!(d && d.notion_configured === false);
+    } catch (e) { return false; }
+  }
+
+  function liveLocalState() {
+    var feed = null;
+    try { feed = JSON.parse(liveRawGet(LIVE_FEED_KEY) || 'null'); } catch (e) { feed = null; }
+    if (!feed || typeof feed !== 'object') feed = null;
+    var sleep = null;
+    var best = '';
+    var keys = store.keys();
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k.indexOf('haena_day_') !== 0) continue;
+      var arr = store.get(k);
+      if (!Array.isArray(arr)) continue;
+      for (var j = 0; j < arr.length; j++) {
+        var e = arr[j];
+        if (!e || e.kind !== 'sleep' || !e.start || e.end) continue;
+        var sk = k.slice('haena_day_'.length) + ' ' + e.start;
+        if (sk >= best) { best = sk; sleep = { date: k.slice('haena_day_'.length), entry: e }; }
+      }
+    }
+    return { activeFeed: feed, activeSleep: sleep };
+  }
+
+  function liveBuildDoc(updatedAt) {
+    var st = liveLocalState();
+    var doc = { v: 1, updatedAt: updatedAt, activeFeed: st.activeFeed, activeSleep: st.activeSleep };
+    if (liveProfileDirty) doc.profile = liveRawGet('haena_profile') || '';
+    return doc;
+  }
+
+  function queueLivePush() {
+    if (liveDisabled() || typeof fetch !== 'function') return;
+    if (livePushBusy) { livePushAgain = true; return; }
+    livePushBusy = true;
+    var doc = liveBuildDoc(Date.now());
+    var sentProfile = Object.prototype.hasOwnProperty.call(doc, 'profile') ? doc.profile : null;
+    var done = function (ok) {
+      if (ok) {
+        if (sentProfile !== null) { liveProfileDirty = false; liveRemoteProfile = sentProfile; }
+        liveRawDel(LIVE_DIRTY_KEY);
+      } else {
+        syncLog('live-state push failed');
+      }
+      livePushBusy = false;
+      if (livePushAgain) { livePushAgain = false; queueLivePush(); }
+    };
+    try {
+      var p = fetch('api/live-state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(doc),
+        keepalive: true
+      });
+      if (p && typeof p.then === 'function') {
+        p.then(function (res) { done(!!(res && res.ok)); }, function (err) { done(false); });
+      } else done(true);
+    } catch (e) { done(false); }
+  }
+
+  // 진행 중 수유·수면·프로필이 바뀐 순간(store.set/store.del 훅)에서 부른다.
+  function liveChanged() {
+    liveRawSet(LIVE_KEY, String(Date.now()));
+    liveRawSet(LIVE_DIRTY_KEY, '1');
+    queueLivePush();
+  }
+
+  function liveOnSet(k, oldVal, newVal) {
+    if (k === LIVE_FEED_KEY) { liveChanged(); return; }
+    if (k === PROFILE_KEY) { liveProfileDirty = true; liveChanged(); return; }
+    if (k.indexOf('haena_day_') === 0) {
+      var a = liveOpenSleepFrom(oldVal), b = liveOpenSleepFrom(newVal);
+      if ((a ? JSON.stringify(a) : '') !== (b ? JSON.stringify(b) : '')) liveChanged();
+    }
+  }
+
+  function liveOnDel(k, oldVal) {
+    if (k === LIVE_FEED_KEY) { liveChanged(); return; }
+    if (k === PROFILE_KEY) { liveProfileDirty = true; liveChanged(); return; }
+    if (k.indexOf('haena_day_') === 0 && liveOpenSleepFrom(oldVal)) liveChanged();
+  }
+
+  function reloadProfileFromStorage() {
+    var v = null;
+    try { var raw = liveRawGet(PROFILE_KEY); v = raw ? JSON.parse(raw) : null; } catch (e) {}
+    PROFILE = (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(PROFILE.birthDate || ''));
+    BIRTH = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+    try { VAX = buildVax(); } catch (e) {}
+    try {
+      renderHero(); renderProfileCards(); applyProfileTips(); renderDocs();
+      renderVax(); renderGrowth(); renderNotes(); renderToday();
+    } catch (e) {}
+  }
+
+  // 부팅 뒤 새로 받은 원격 live 를 화면에 반영
+  function liveApplyAndRender(live) {
+    var r = liveApply(live, false);
+    if (!r.applied) return r;
+    if (r.profile) reloadProfileFromStorage();
+    if (r.feed) {
+      if (activeFeed()) { initQuickFeed(); ensureFeedTicker(); } else { stopFeedTicker(); }
+      updateActiveFeedText();
+      syncQuickFeed();
+      updateFeedSideTimers();
+    }
+    if (r.sleep) renderQuickState();
+    try { renderToday(); updateActiveFeedText(); updateFeedElapsedBadge(); updateSleepElapsedStatus(); refreshLiveClock(); } catch (e) {}
+    return r;
+  }
+
+  function liveOnRemote(j) {
+    if (!j || typeof j !== 'object') return;
+    if (j.configured === false) return;
+    var remote = (j.live && typeof j.live === 'object') ? j.live : null;
+    var remoteAt = remote ? (Number(remote.updatedAt) || 0) : 0;
+    liveRemoteKnown = true;
+    if (remote) liveApplyAndRender(remote);
+    liveRemoteProfile = remote ? (typeof remote.profile === 'string' ? remote.profile : null) : null;
+    liveRemoteAt = remoteAt;
+    var localProf = liveRawGet('haena_profile');
+    var localAt = Number(liveRawGet(LIVE_KEY)) || 0;
+    if (localAt > remoteAt) { queueLivePush(); return; }
+    if (liveRawGet(LIVE_DIRTY_KEY) === '1') { queueLivePush(); return; }
+    if (localProf && localProf !== liveRemoteProfile) { liveProfileDirty = true; queueLivePush(); }
+  }
+
+  function liveFetchRemote() {
+    if (liveDisabled() || typeof fetch !== 'function') return;
+    var p;
+    try { p = fetch('api/live-state', { method: 'GET' }); } catch (e) { return; }
+    if (!p || typeof p.then !== 'function') return;
+    p.then(function (res) {
+      if (!res || !res.ok || typeof res.json !== 'function') return;
+      try {
+        res.json().then(function (j) { try { liveOnRemote(j); } catch (e) { syncLog('live remote error', e); } }, function () {});
+      } catch (e) {}
+    }, function () {});
+  }
+
+  function liveBootSync() {
+    if (liveDisabled()) return;
+    liveFetchRemote();
+  }
 
   var pad = function (n) { return String(n).padStart(2, '0'); };
   var ymd = function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
@@ -3903,7 +4168,10 @@
       refreshLiveClock();
     }, 30000);
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) { updateFeedElapsedBadge(); updateSleepElapsedStatus(); refreshLiveClock(); }
+      if (!document.hidden) {
+        updateFeedElapsedBadge(); updateSleepElapsedStatus(); refreshLiveClock();
+        try { liveBootSync(); } catch (e) {}
+      }
     });
   }
 
@@ -5858,6 +6126,7 @@
   renderVax();
   renderGrowth();
   renderNotes();
+  try { liveBootSync(); } catch (e) {}
   var savedTab = sess.get('haena_tab');
   if (savedTab === 'note') savedTab = 'growth';
   if (savedTab === 'hold') savedTab = 'memo';
