@@ -1900,27 +1900,102 @@
      완료·저장·수정·삭제 시점에만 보낸다. 실패해도 화면·저장·오프라인 동작에는 영향이 없다(콘솔 로그만). */
   var syncQueue = [];
   var syncBusy = false;
+  // 아직 노션에 못 올린 변경(실패·오프라인)은 haena_sync_pending 에 남겨 두어 유실되지 않게 한다.
+  // pull 은 이 origin_id 들을 건드리지 않고, 다음 부팅·포그라운드 복귀 때 다시 올려 본다.
+  var SYNC_PENDING_KEY = 'haena_sync_pending';
+  var syncSeq = 0;
 
   function syncLog(msg, err) {
     try { if (typeof console !== 'undefined' && console && console.warn) console.warn('[notion-sync] ' + msg, err || ''); } catch (e) {}
   }
 
+  function syncPendingLoad() {
+    var out = {};
+    try {
+      var raw = liveRawGet(SYNC_PENDING_KEY);
+      if (!raw) return out;
+      var v = JSON.parse(raw);
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        for (var k in v) {
+          if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+          var it = v[k];
+          if (!it || typeof it !== 'object' || !it.ev || !it.ev.origin_id) continue;
+          out[k] = it;
+          var s = Number(it.seq) || 0;
+          if (s > syncSeq) syncSeq = s;
+        }
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  function syncPendingSave(map) {
+    try {
+      var n = 0;
+      for (var k in map) { if (Object.prototype.hasOwnProperty.call(map, k)) n++; }
+      if (!n) { liveRawDel(SYNC_PENDING_KEY); return; }
+      liveRawSet(SYNC_PENDING_KEY, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  function syncPendingHas(originId) {
+    var m = syncPendingLoad();
+    return Object.prototype.hasOwnProperty.call(m, originId);
+  }
+
   function enqueueSync(ev) {
+    if (!ev || !ev.origin_id) return;
+    var seq = ++syncSeq;
+    var pm = syncPendingLoad();
+    pm[ev.origin_id] = { ev: ev, seq: seq };
+    syncPendingSave(pm);
     // 같은 기록에 대한 대기 중 이벤트는 최신 것으로 합친다.
     for (var i = 0; i < syncQueue.length; i++) {
-      if (syncQueue[i].origin_id === ev.origin_id) { syncQueue[i] = ev; return; }
+      if (syncQueue[i].ev.origin_id === ev.origin_id) { syncQueue[i] = { ev: ev, seq: seq }; return; }
     }
-    syncQueue.push(ev);
+    syncQueue.push({ ev: ev, seq: seq });
+    flushSync();
+  }
+
+  function flushPendingSync() {
+    // 실패해서 남아 있는 변경을 오래된 순서로 다시 올려 본다.
+    if (typeof fetch !== 'function') return;
+    var pm = syncPendingLoad();
+    var list = [];
+    for (var k in pm) {
+      if (Object.prototype.hasOwnProperty.call(pm, k)) list.push(pm[k]);
+    }
+    if (!list.length) return;
+    list.sort(function (a, b) { return (Number(a.seq) || 0) - (Number(b.seq) || 0); });
+    for (var i = 0; i < list.length; i++) {
+      var ev = list[i].ev;
+      var dup = false;
+      for (var j = 0; j < syncQueue.length; j++) {
+        if (syncQueue[j].ev.origin_id === ev.origin_id) { dup = true; break; }
+      }
+      if (!dup) syncQueue.push({ ev: ev, seq: Number(list[i].seq) || 0 });
+    }
     flushSync();
   }
 
   function flushSync() {
     if (syncBusy || !syncQueue.length) return;
     if (typeof fetch !== 'function') { syncQueue.length = 0; return; }
-    var ev = syncQueue.shift();
+    var item = syncQueue.shift();
+    var ev = item.ev;
+    var seq = item.seq;
     syncBusy = true;
     var finish = function (failed, detail) {
       if (failed) syncLog('sync failed: ' + ev.action + ' ' + ev.origin_id, detail);
+      else {
+        try {
+          var pm = syncPendingLoad();
+          if (pm[ev.origin_id] && Number(pm[ev.origin_id].seq) === seq) {
+            delete pm[ev.origin_id];
+            syncPendingSave(pm);
+          }
+        } catch (e) {}
+      }
       syncBusy = false;
       flushSync();
     };
@@ -2594,6 +2669,351 @@
   function liveBootSync() {
     if (liveDisabled()) return;
     liveFetchRemote();
+  }
+
+  /* ---------------- 노션 일반 기록 양방향 동기화 (GET api/pull) ----------------
+     앱 시작과 포그라운드 복귀 때 노션의 일반 기록(수유·수면·기저귀·성장·예방접종·메모)을 읽어
+     localStorage 와 병합한다. 반영은 store.set 훅을 타지 않고 localStorage 에 바로 써서(다시 노션으로
+     되돌려 보내지 않게) 하고 화면만 다시 그린다. 아직 노션에 못 올린 로컬 변경(haena_sync_pending)은
+     건드리지 않고, 지난번 pull 에 노션에 있던 기록(haena_pull_known)이 이번에 없어졌을 때만
+     노션에서 지워진 것으로 보고 로컬에서 정리한다. */
+  var PULL_KNOWN_KEY = 'haena_pull_known';
+  var PULL_MIN_GAP_MS = 15000;
+  var pullBusy = false;
+  var pullLastAt = 0;
+
+  function pullKnownLoad() {
+    var out = {};
+    try {
+      var raw = liveRawGet(PULL_KNOWN_KEY);
+      if (!raw) return out;
+      var arr = JSON.parse(raw);
+      if (Array.isArray(arr)) arr.forEach(function (x) { if (x) out[String(x)] = 1; });
+    } catch (e) {}
+    return out;
+  }
+
+  function pullKnownSave(map) {
+    var arr = [];
+    for (var k in map) { if (Object.prototype.hasOwnProperty.call(map, k)) arr.push(k); }
+    arr.sort();
+    var s = JSON.stringify(arr);
+    if (liveRawGet(PULL_KNOWN_KEY) === s) return; // 바뀐 게 없으면 쓰지 않는다(불필요한 저장·동기화 방지)
+    liveRawSet(PULL_KNOWN_KEY, s);
+  }
+
+  function pullRawSet(k, v) {
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {}
+  }
+
+  function pullRawDel(k) {
+    try { localStorage.removeItem(k); } catch (e) {}
+  }
+
+  function pullNum(v) {
+    if (v === null || v === '' || typeof v === 'undefined') return null;
+    var n = Number(v);
+    if (!isFinite(n)) return null;
+    return n;
+  }
+
+  function pullStr(v) { return v == null ? '' : String(v); }
+
+  function pullEntryKey(e) {
+    if (!e || typeof e !== 'object') return '';
+    if (e.kind === 'feed') {
+      return 'feed|' + [pullStr(e.method || '수유'), pullStr(e.side),
+        pullStr(e.start || e.time), pullStr(e.end), pullNum(e.min), pullNum(e.ml), pullStr(e.memo),
+        pullNum(e.leftMin), pullNum(e.rightMin)].join('|');
+    }
+    if (e.kind === 'sleep') {
+      return 'sleep|' + [pullStr(e.nap || '수면'), pullStr(e.start || e.time), pullStr(e.end),
+        pullNum(e.min), pullStr(e.memo)].join('|');
+    }
+    if (e.kind === 'diaper') {
+      return 'diaper|' + [pullStr(e.dk || '기저귀'), pullStr(e.time || e.start), pullStr(e.memo)].join('|');
+    }
+    return JSON.stringify(e);
+  }
+
+  function pullGrowthKey(g) {
+    g = g || {};
+    return [pullStr(g.date), pullNum(g.w), pullNum(g.h), pullNum(g.hc), pullStr(g.memo)].join('|');
+  }
+
+  function pullVaxKey(v) {
+    v = v || {};
+    return [v.done ? '1' : '0', pullStr(v.date), pullStr(v.memo)].join('|');
+  }
+
+  function pullNoteCat(n) {
+    if (n && n.category === 'memo') return 'memo';
+    if (n && n.category === 'health') return 'health';
+    return 'tip';
+  }
+
+  function pullNoteKey(n) {
+    n = n || {};
+    return [pullStr(n.date), noteTimeText(n.time), pullNoteCat(n), pullStr(n.title),
+      pullStr(n.question), pullStr(n.tag)].join('|');
+  }
+
+  function pullApplyDays(remoteDays, pending, oldKnown) {
+    var changed = false;
+    var localDates = {};
+    var keys = store.keys();
+    var i;
+    for (i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('haena_day_') === 0) localDates[keys[i].slice('haena_day_'.length)] = 1;
+    }
+    var dates = {};
+    for (var rd in remoteDays) { if (Object.prototype.hasOwnProperty.call(remoteDays, rd)) dates[rd] = 1; }
+    for (var ld in localDates) { if (Object.prototype.hasOwnProperty.call(localDates, ld)) dates[ld] = 1; }
+    for (var date in dates) {
+      if (!Object.prototype.hasOwnProperty.call(dates, date)) continue;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      var key = 'haena_day_' + date;
+      var localArr = store.get(key);
+      if (!Array.isArray(localArr)) localArr = [];
+      var remoteArr = (remoteDays && Array.isArray(remoteDays[date])) ? remoteDays[date] : [];
+      var remoteById = {};
+      var j;
+      for (j = 0; j < remoteArr.length; j++) {
+        if (remoteArr[j] && remoteArr[j].id) remoteById[remoteArr[j].id] = remoteArr[j];
+      }
+      var out = [];
+      var seen = {};
+      for (j = 0; j < localArr.length; j++) {
+        var le = localArr[j];
+        if (!le || !le.id) { out.push(le); continue; }
+        seen[le.id] = 1;
+        var oid = 'day:' + date + ':' + le.id;
+        if (Object.prototype.hasOwnProperty.call(pending, oid)) { out.push(le); continue; }
+        var remote = remoteById[le.id];
+        if (remote) {
+          out.push(pullEntryKey(le) === pullEntryKey(remote) ? le : remote);
+          continue;
+        }
+        if (le.kind === 'sleep' && le.start && !le.end) { out.push(le); continue; }
+        if (oldKnown[oid]) continue; // 노션에서 지워진 기록
+        out.push(le); // 아직 노션에 못 올린 로컬 기록은 유지
+      }
+      for (j = 0; j < remoteArr.length; j++) {
+        var re2 = remoteArr[j];
+        if (!re2 || !re2.id || seen[re2.id]) continue;
+        if (Object.prototype.hasOwnProperty.call(pending, 'day:' + date + ':' + re2.id)) continue;
+        out.push(re2);
+      }
+      if (JSON.stringify(localArr) === JSON.stringify(out)) continue;
+      if (!out.length) {
+        if (store.get(key) !== null) { pullRawDel(key); changed = true; }
+      } else {
+        pullRawSet(key, out);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function pullApplyGrowth(list, pending, oldKnown) {
+    var changed = false;
+    var remoteById = {};
+    var i;
+    for (i = 0; i < list.length; i++) { if (list[i] && list[i].id) remoteById[list[i].id] = list[i]; }
+    var keys = store.keys();
+    for (i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k.indexOf('haena_growth_') !== 0) continue;
+      var id = k.slice('haena_growth_'.length);
+      var oid = 'growth:' + id;
+      if (Object.prototype.hasOwnProperty.call(pending, oid)) continue;
+      var remote = remoteById[id];
+      var local = store.get(k);
+      if (remote) {
+        if (pullGrowthKey(local) !== pullGrowthKey(remote)) {
+          var next = { id: id, date: remote.date,
+            h: remote.h == null ? null : remote.h, w: remote.w == null ? null : remote.w,
+            memo: pullStr(remote.memo) };
+          if (remote.hc != null) next.hc = remote.hc;
+          if (local && local.detail != null) next.detail = local.detail;
+          pullRawSet(k, next);
+          changed = true;
+        }
+      } else if (oldKnown[oid]) {
+        pullRawDel(k);
+        changed = true;
+      }
+    }
+    for (var rid in remoteById) {
+      if (!Object.prototype.hasOwnProperty.call(remoteById, rid)) continue;
+      if (Object.prototype.hasOwnProperty.call(pending, 'growth:' + rid)) continue;
+      var key2 = 'haena_growth_' + rid;
+      if (store.get(key2) == null) {
+        var rr = remoteById[rid];
+        var out = { id: rid, date: rr.date,
+          h: rr.h == null ? null : rr.h, w: rr.w == null ? null : rr.w, memo: pullStr(rr.memo) };
+        if (rr.hc != null) out.hc = rr.hc;
+        pullRawSet(key2, out);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function pullApplyVax(list, pending, oldKnown) {
+    var changed = false;
+    var remoteById = {};
+    var i;
+    for (i = 0; i < list.length; i++) { if (list[i] && list[i].id) remoteById[list[i].id] = list[i]; }
+    var keys = store.keys();
+    for (i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k.indexOf('haena_vax_') !== 0) continue;
+      var id = k.slice('haena_vax_'.length);
+      var oid = 'vax:' + id;
+      if (Object.prototype.hasOwnProperty.call(pending, oid)) continue;
+      var remote = remoteById[id];
+      var local = store.get(k) || {};
+      if (remote) {
+        if (pullVaxKey(local) !== pullVaxKey(remote)) {
+          var next = { done: !!remote.done };
+          if (remote.done && remote.date) next.date = remote.date;
+          if (remote.memo) next.memo = pullStr(remote.memo);
+          if (local.due) next.due = local.due;
+          if (local.hospital) next.hospital = local.hospital;
+          pullRawSet(k, next);
+          changed = true;
+        }
+      } else if (oldKnown[oid]) {
+        pullRawDel(k);
+        changed = true;
+      }
+    }
+    for (var rid in remoteById) {
+      if (!Object.prototype.hasOwnProperty.call(remoteById, rid)) continue;
+      if (Object.prototype.hasOwnProperty.call(pending, 'vax:' + rid)) continue;
+      var key2 = 'haena_vax_' + rid;
+      if (store.get(key2) == null) {
+        var rr = remoteById[rid];
+        var out = { done: !!rr.done };
+        if (rr.done && rr.date) out.date = rr.date;
+        if (rr.memo) out.memo = pullStr(rr.memo);
+        pullRawSet(key2, out);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function pullApplyNotes(list, pending, oldKnown) {
+    var changed = false;
+    var remoteById = {};
+    var i;
+    for (i = 0; i < list.length; i++) { if (list[i] && list[i].id) remoteById[list[i].id] = list[i]; }
+    var keys = store.keys();
+    for (i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (k.indexOf('haena_note_') !== 0) continue;
+      var id = k.slice('haena_note_'.length);
+      var oid = 'note:' + id;
+      if (Object.prototype.hasOwnProperty.call(pending, oid)) continue;
+      var remote = remoteById[id];
+      var local = store.get(k);
+      if (!local || typeof local !== 'object') local = {};
+      if (remote) {
+        if (pullNoteKey(local) !== pullNoteKey(remote)) {
+          var next = {};
+          for (var lk in local) { if (Object.prototype.hasOwnProperty.call(local, lk)) next[lk] = local[lk]; }
+          next.id = id;
+          next.date = remote.date;
+          next.title = remote.title || local.title || '';
+          next.category = remote.category || 'tip';
+          if (remote.time) next.time = remote.time; else delete next.time;
+          if (remote.question) next.question = remote.question; else delete next.question;
+          if (remote.tag) next.tag = remote.tag; else if (next.category === 'tip') delete next.tag;
+          pullRawSet(k, next);
+          changed = true;
+        }
+      } else if (oldKnown[oid]) {
+        pullRawDel(k);
+        changed = true;
+      }
+    }
+    for (var rid in remoteById) {
+      if (!Object.prototype.hasOwnProperty.call(remoteById, rid)) continue;
+      if (Object.prototype.hasOwnProperty.call(pending, 'note:' + rid)) continue;
+      var key2 = 'haena_note_' + rid;
+      if (store.get(key2) == null) {
+        var rr = remoteById[rid];
+        var out = { id: rid, date: rr.date, category: rr.category || 'tip',
+          title: rr.title || rr.date };
+        if (rr.time) out.time = rr.time;
+        if (rr.question) out.question = rr.question;
+        if (rr.tag) out.tag = rr.tag;
+        pullRawSet(key2, out);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function pullRerender() {
+    try { renderToday(); } catch (e) { syncLog('pull render error', e); }
+    try { renderVax(); } catch (e) {}
+    try { renderGrowth(); } catch (e) {}
+    try { renderNotes(); } catch (e) {}
+    try { updateFeedElapsedBadge(); updateSleepElapsedStatus(); updateActiveFeedText(); refreshLiveClock(); } catch (e) {}
+  }
+
+  // pull 응답을 localStorage 에 병합한다. 응답 모양이 아니면 null, 아니면 바뀜 여부(boolean).
+  function pullApplyAll(j) {
+    if (!j || typeof j !== 'object' || j.ok === false || j.configured === false) return null;
+    var recs = j.records;
+    if (!recs || typeof recs !== 'object') return null;
+    var pending = syncPendingLoad();
+    var oldKnown = pullKnownLoad();
+    var changed = false;
+    if (recs.days && typeof recs.days === 'object') {
+      if (pullApplyDays(recs.days, pending, oldKnown)) changed = true;
+    }
+    if (Array.isArray(recs.growth) && pullApplyGrowth(recs.growth, pending, oldKnown)) changed = true;
+    if (Array.isArray(recs.vax) && pullApplyVax(recs.vax, pending, oldKnown)) changed = true;
+    if (Array.isArray(recs.notes) && pullApplyNotes(recs.notes, pending, oldKnown)) changed = true;
+    if (Array.isArray(j.known)) {
+      var nk = {};
+      for (var i = 0; i < j.known.length; i++) { if (j.known[i]) nk[String(j.known[i])] = 1; }
+      pullKnownSave(nk);
+    }
+    if (changed) pullRerender();
+    return changed;
+  }
+
+  function pullFetch() {
+    if (liveDisabled() || typeof fetch !== 'function') return;
+    if (pullBusy) return;
+    var now = Date.now();
+    if (pullLastAt && now - pullLastAt < PULL_MIN_GAP_MS) return;
+    pullBusy = true;
+    pullLastAt = now;
+    var done = function () { pullBusy = false; };
+    var p;
+    try { p = fetch('api/pull', { method: 'GET' }); } catch (e) { done(); return; }
+    if (!p || typeof p.then !== 'function') { done(); return; }
+    p.then(function (res) {
+      if (!res || !res.ok || typeof res.json !== 'function') { done(); return; }
+      try {
+        res.json().then(function (j) {
+          var applied = null;
+          try { applied = pullApplyAll(j); } catch (e) { syncLog('pull apply error', e); }
+          done();
+          if (applied !== null) { try { flushPendingSync(); } catch (e2) {} }
+        }, function () { done(); });
+      } catch (e) { done(); }
+    }, function () { done(); });
+  }
+
+  function pullBootSync() {
+    pullFetch();
   }
 
   var pad = function (n) { return String(n).padStart(2, '0'); };
@@ -4171,6 +4591,7 @@
       if (!document.hidden) {
         updateFeedElapsedBadge(); updateSleepElapsedStatus(); refreshLiveClock();
         try { liveBootSync(); } catch (e) {}
+        try { pullBootSync(); } catch (e) {}
       }
     });
   }
@@ -6127,6 +6548,7 @@
   renderGrowth();
   renderNotes();
   try { liveBootSync(); } catch (e) {}
+  try { pullBootSync(); } catch (e) {}
   var savedTab = sess.get('haena_tab');
   if (savedTab === 'note') savedTab = 'growth';
   if (savedTab === 'hold') savedTab = 'memo';
