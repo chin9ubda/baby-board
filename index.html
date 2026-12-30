@@ -3032,6 +3032,29 @@
     pullFetch();
   }
 
+  /* ---------------- 노션 직접 프록시(새 APK) 감지 ----------------
+     새 APK 의 bridge.js 는 window.__haena.caps.notionProxy 로 api/notion 프록시를 노출한다.
+     구버전 APK(창 없음)와 피클 미니앱(app.py)에는 없으므로 기존 api/pull·api/live-state·api/sync 를 그대로 쓴다.
+     다음 단계에서 pullViaProxy() 가 생기면 hasNotionProxy() 일 때만 notionApi(...) 로 부르고,
+     결과는 반드시 localFirst 병합 보호를 통과시킨다. */
+  function hasNotionProxy() {
+    return !!(window.__haena && window.__haena.caps && window.__haena.caps.notionProxy);
+  }
+
+  function notionApi(method, path, body) {
+    var payload = body == null ? null : body;
+    return fetch('api/notion', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: method, path: path, body: payload })
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        if (!res.ok) throw new Error('notion ' + res.status + ': ' + text);
+        return text ? JSON.parse(text) : {};
+      });
+    });
+  }
+
   var pad = function (n) { return String(n).padStart(2, '0'); };
   var ymd = function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
   var parseYmd = function (s) { var p = s.split('-'); return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2])); };
