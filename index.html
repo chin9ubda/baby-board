@@ -2755,7 +2755,7 @@
   function pullNoteKey(n) {
     n = n || {};
     return [pullStr(n.date), noteTimeText(n.time), pullNoteCat(n), pullStr(n.title),
-      pullStr(n.question), pullStr(n.tag)].join('|');
+      pullStr(n.question), pullStr(n.detail), pullStr(n.tag)].join('|');
   }
 
   function pullApplyDays(remoteDays, pending, oldKnown) {
@@ -2930,6 +2930,7 @@
           next.category = remote.category || 'tip';
           if (remote.time) next.time = remote.time; else delete next.time;
           if (remote.question) next.question = remote.question; else delete next.question;
+          if (remote.detail) next.detail = remote.detail; else delete next.detail;
           if (remote.tag) next.tag = remote.tag; else if (next.category === 'tip') delete next.tag;
           pullRawSet(k, next);
           changed = true;
@@ -2949,6 +2950,7 @@
           title: rr.title || rr.date };
         if (rr.time) out.time = rr.time;
         if (rr.question) out.question = rr.question;
+        if (rr.detail) out.detail = rr.detail;
         if (rr.tag) out.tag = rr.tag;
         pullRawSet(key2, out);
         changed = true;
