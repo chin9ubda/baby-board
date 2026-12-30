@@ -2752,10 +2752,22 @@
     return 'tip';
   }
 
+  function splitNoteParts(q, d) {
+    var qs = pullStr(q).trim(), ds = pullStr(d).trim();
+    var idx = qs.indexOf('[피클 정리]');
+    if (idx >= 0) {
+      var after = qs.slice(idx + '[피클 정리]'.length).trim();
+      qs = qs.slice(0, idx).trim();
+      if (!ds && after) ds = after;
+    }
+    return { q: qs, d: ds };
+  }
+
   function pullNoteKey(n) {
     n = n || {};
+    var sp = splitNoteParts(n.question, n.detail);
     return [pullStr(n.date), noteTimeText(n.time), pullNoteCat(n), pullStr(n.title),
-      pullStr(n.question), pullStr(n.detail), pullStr(n.tag)].join('|');
+      sp.q, sp.d, pullStr(n.tag)].join('|');
   }
 
   function pullApplyDays(remoteDays, pending, oldKnown) {
@@ -2924,13 +2936,14 @@
         if (pullNoteKey(local) !== pullNoteKey(remote)) {
           var next = {};
           for (var lk in local) { if (Object.prototype.hasOwnProperty.call(local, lk)) next[lk] = local[lk]; }
+          var spR = splitNoteParts(remote.question, remote.detail);
           next.id = id;
           next.date = remote.date;
           next.title = remote.title || local.title || '';
           next.category = remote.category || 'tip';
           if (remote.time) next.time = remote.time; else delete next.time;
-          if (remote.question) next.question = remote.question; else delete next.question;
-          if (remote.detail) next.detail = remote.detail; else delete next.detail;
+          if (spR.q) next.question = spR.q; else delete next.question;
+          if (spR.d) next.detail = spR.d; else delete next.detail;
           if (remote.tag) next.tag = remote.tag; else if (next.category === 'tip') delete next.tag;
           pullRawSet(k, next);
           changed = true;
@@ -2946,11 +2959,12 @@
       var key2 = 'haena_note_' + rid;
       if (store.get(key2) == null) {
         var rr = remoteById[rid];
+        var spRr = splitNoteParts(rr.question, rr.detail);
         var out = { id: rid, date: rr.date, category: rr.category || 'tip',
           title: rr.title || rr.date };
         if (rr.time) out.time = rr.time;
-        if (rr.question) out.question = rr.question;
-        if (rr.detail) out.detail = rr.detail;
+        if (spRr.q) out.question = spRr.q;
+        if (spRr.d) out.detail = spRr.d;
         if (rr.tag) out.tag = rr.tag;
         pullRawSet(key2, out);
         changed = true;
@@ -6073,9 +6087,10 @@
     $('#noteEmpty').hidden = true;
     ul.innerHTML = list.map(function (n) {
       var p = parseYmd(n.date);
-      var snip = noteSnippet(n.detail);
+      var spN = splitNoteParts(n.question, n.detail);
+      var snip = noteSnippet(spN.d);
       var bd = noteBadge(n);
-      var q = String(n.question || '').trim();
+      var q = spN.q;
       var preview = q
         ? '<span class="nq"><span class="nqk" aria-hidden="true">💬</span>' + esc(q) + '</span>'
         : (snip ? '<span class="nsnippet">' + esc(snip) + '</span>' : '');
@@ -6302,7 +6317,8 @@
     detailLastFocus = document.activeElement;
     var cat = noteCat(rec);
     var bd = noteBadge(rec);
-    var q = String(rec.question || '').trim();
+    var spD = splitNoteParts(rec.question, rec.detail);
+    var q = spD.q;
     $('#detailHeadTitle').textContent = cat === 'memo' ? '기념·메모' : (q ? '육아 상담' : '육아 팁');
     var body = $('#detailBody');
     body.textContent = '';
@@ -6319,7 +6335,7 @@
       t.appendChild(document.createTextNode(title));
       body.appendChild(t);
     }
-    var detail = String(rec.detail || '').trim();
+    var detail = spD.d;
     if (q) {
       var qb = document.createElement('div');
       qb.className = 'qabox q';
