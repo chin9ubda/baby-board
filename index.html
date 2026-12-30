@@ -5550,7 +5550,7 @@
     {
       gid: 'g2', title: '생후 2개월', when: '생후 2개월 무렵', open: true,
       items: [
-        { id: 'd2_mix', name: '5가 혼합백신 1차', when: 'DTaP·폴리오·Hib' },
+        { id: 'd2_mix', name: '6가 혼합백신 1차', when: 'DTaP·폴리오·Hib·B형간염' },
         { id: 'd2_pcv', name: '폐렴구균(PCV) 1차', when: '폐렴구균' },
         { id: 'd2_rota', name: '로타바이러스 1차', when: '먹는 백신' }
       ]
@@ -5558,7 +5558,7 @@
     {
       gid: 'g4', title: '생후 4개월', when: '생후 4개월 무렵', open: false,
       items: [
-        { id: 'd4_mix', name: '5가 혼합백신 2차', when: 'DTaP·폴리오·Hib' },
+        { id: 'd4_mix', name: '6가 혼합백신 2차', when: 'DTaP·폴리오·Hib·B형간염' },
         { id: 'd4_pcv', name: '폐렴구균(PCV) 2차', when: '폐렴구균' },
         { id: 'd4_rota', name: '로타바이러스 2차', when: '먹는 백신' }
       ]
@@ -5566,7 +5566,7 @@
     {
       gid: 'g6', title: '생후 6개월', when: '생후 6개월 무렵', open: false,
       items: [
-        { id: 'd6_mix', name: '5가 혼합백신 3차', when: 'DTaP·폴리오·Hib' },
+        { id: 'd6_mix', name: '6가 혼합백신 3차', when: 'DTaP·폴리오·Hib·B형간염' },
         { id: 'd6_pcv', name: '폐렴구균(PCV) 3차', when: '폐렴구균' },
         { id: 'd6_rota', name: '로타바이러스 3차', when: '제품에 따라 2회로 끝나기도 해요' },
         { id: 'd6_hepb', name: 'B형간염 3차', when: '생후 6개월 무렵' },
@@ -5638,7 +5638,6 @@
       '<span class="vmain"><span class="vname">' + esc(it.name) + (it.tag ? '<span class="tag">' + esc(it.tag) + '</span>' : '') + '</span>' +
       '<span class="vsub">' + esc(subs.join(' · ')) + '</span></span>' +
       '<button class="miniedit" type="button" data-vedit="' + esc(it.id) + '" aria-label="' + esc(it.name) + ' 수정">수정</button>' +
-      (done ? '<input class="vdate" type="date" data-vdate="' + it.id + '" value="' + esc(rec.date || ymd(new Date())) + '" max="' + ymd(new Date()) + '" aria-label="' + esc(it.name) + ' 접종일">' : '') +
       '</div>';
   }
 
