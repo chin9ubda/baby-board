@@ -2724,7 +2724,7 @@
     if (e.kind === 'feed') {
       return 'feed|' + [pullStr(e.method || '수유'), pullStr(e.side),
         pullStr(e.start || e.time), pullStr(e.end), pullNum(e.min), pullNum(e.ml), pullStr(e.memo),
-        pullNum(e.leftMin), pullNum(e.rightMin)].join('|');
+        pullNum(e.leftMin), pullNum(e.rightMin), pullStr(e.lastSide)].join('|');
     }
     if (e.kind === 'sleep') {
       return 'sleep|' + [pullStr(e.nap || '수면'), pullStr(e.start || e.time), pullStr(e.end),
@@ -2803,7 +2803,21 @@
         if (Object.prototype.hasOwnProperty.call(pending, oid)) { out.push(le); continue; }
         var remote = remoteById[le.id];
         if (remote) {
-          out.push(pullEntryKey(le) === pullEntryKey(remote) ? le : remote);
+          if (pullEntryKey(le) === pullEntryKey(remote)) {
+            out.push(le);
+          } else {
+            // 노션(옛 판·원본 서버)에 lastSide 가 빠져 와도 이미 알던 로컬 값은 지키고, 바뀐 것은 remote 를 따른다.
+            var merged = remote;
+            if (!remote.lastSide && le.lastSide && remote.kind === 'feed' && remote.method === '모유' && remote.side === '양쪽') {
+              var lsMin = le.lastSide === '왼쪽' ? remote.leftMin : remote.rightMin;
+              if (lsMin !== 0) {
+                merged = {};
+                for (var mk in remote) { if (Object.prototype.hasOwnProperty.call(remote, mk)) merged[mk] = remote[mk]; }
+                merged.lastSide = le.lastSide;
+              }
+            }
+            out.push(merged);
+          }
           continue;
         }
         if (le.kind === 'sleep' && le.start && !le.end) { out.push(le); continue; }
@@ -3377,11 +3391,24 @@
     return kind === 'feed' ? 'i-bottle' : kind === 'sleep' ? 'i-moon' : 'i-diaper';
   }
 
-  // 양쪽 수유인데 왼쪽·오른쪽 분이 함께 저장돼 있으면 '(좌 8 · 우 7)' 꼬리표를 만든다. 과거 기록은 빈 문자열.
+  function lastSideLabel(e) {
+    if (!e || e.method !== '모유' || e.side !== '양쪽') return '';
+    if (e.lastSide !== '왼쪽' && e.lastSide !== '오른쪽') return '';
+    var m = e.lastSide === '왼쪽' ? e.leftMin : e.rightMin;
+    if (m === 0) return '';
+    return e.lastSide === '왼쪽' ? '마지막 좌' : '마지막 우';
+  }
+
+  // 양쪽 수유인데 왼쪽·오른쪽 분이 함께 저장돼 있으면 '(좌 8 · 우 7)' 꼬리표를 만든다. lastSide 가 있으면 함께 표시.
   function feedSideBreak(e) {
     if (!e || e.method !== '모유' || e.side !== '양쪽') return '';
-    if (e.leftMin == null && e.rightMin == null) return '';
-    return ' (좌 ' + esc(e.leftMin != null ? e.leftMin : 0) + ' · 우 ' + esc(e.rightMin != null ? e.rightMin : 0) + ')';
+    var parts = [];
+    if (e.leftMin != null || e.rightMin != null) {
+      parts.push('좌 ' + esc(e.leftMin != null ? e.leftMin : 0) + ' · 우 ' + esc(e.rightMin != null ? e.rightMin : 0));
+    }
+    var ls = lastSideLabel(e);
+    if (ls) parts.push(ls);
+    return parts.length ? ' (' + parts.join(' · ') + ')' : '';
   }
 
   function entryTitle(e) {
@@ -3610,6 +3637,7 @@
   var sheetEditDate = null;
   var sheetActiveFeed = false; // 진행 중인 수유(haena_active_feed)를 시트에서 종료·수정하는 중인지
   var sheetBaseMin = null;     // 왼쪽·오른쪽 분이 없는 과거 양쪽 기록을 수정할 때의 기존 총 시간(분)
+  var sheetLastSide = null;    // 양쪽 수유의 마지막 먹인 쪽(왼쪽·오른쪽)
   var lastFocus = null;
 
   function segVal(name) {
@@ -3682,6 +3710,7 @@
     $('#fleft').value = '';
     $('#fright').value = '';
     sheetBaseMin = null;
+    sheetLastSide = null;
     lrDrivenPrev = false;
     $('#formErr').hidden = true;
     $$('#entryForm .seg').forEach(function (seg) {
@@ -3704,6 +3733,7 @@
             // 좌·우 분이 없는 과거 양쪽 기록 — 나눠 넣기 전까지 기존 총 시간을 그대로 둔다.
             sheetBaseMin = Number(editEntry.min);
           }
+          sheetLastSide = (editEntry.side === '양쪽' && (editEntry.lastSide === '왼쪽' || editEntry.lastSide === '오른쪽')) ? editEntry.lastSide : null;
         } else {
           if (editEntry.ml != null) $('#fml').value = String(editEntry.ml);
           if (editEntry.start) $('#fstart').value = editEntry.start;
@@ -3755,6 +3785,13 @@
       if (tot < 1) tot = 1;
       var sp = splitSideMins(st.left, st.right, st.curSide, tot);
       ed.leftMin = sp.leftMin; ed.rightMin = sp.rightMin;
+      var curS = st.curSide === '오른쪽' ? '오른쪽' : '왼쪽';
+      var othS = curS === '왼쪽' ? '오른쪽' : '왼쪽';
+      if ((curS === '왼쪽' ? sp.leftMin : sp.rightMin) === 0) {
+        if ((othS === '왼쪽' ? sp.leftMin : sp.rightMin) > 0) ed.lastSide = othS;
+      } else {
+        ed.lastSide = curS;
+      }
       ed.end = addMinHM(act.start, tot);
     }
     openSheet('feed', ed);
@@ -4235,6 +4272,10 @@
             start: start, end: addMinHM(start, lrTotalMin), min: lrTotalMin, time: start, ml: null, memo: memo
           };
           if (hasLR) { entry.leftMin = lv.left || 0; entry.rightMin = lv.right || 0; }
+          if (sheetLastSide === '왼쪽' || sheetLastSide === '오른쪽') {
+            var slm = hasLR ? (sheetLastSide === '왼쪽' ? (lv.left || 0) : (lv.right || 0)) : null;
+            if (slm !== 0) entry.lastSide = sheetLastSide;
+          }
         } else {
           if (!start) {
             err.textContent = '수유 시작 시각을 넣어 주세요.';
@@ -4898,11 +4939,18 @@
       entry.side = act.side;
       entry.ml = null;
       if (both) {
-        // 왼쪽·오른쪽 쌓인 시간을 총 분 안에서 나눠 저장(합 = 총 분)
+        // 왼쪽·오른쪽 쌓인 시간을 총 분 안에서 나눠 저장(합 = 총 분) + 마지막 먹인 쪽(lastSide) 기록
         var st = feedSideMs(act);
         var sp = splitSideMins(st.left, st.right, st.curSide, mins);
         entry.leftMin = sp.leftMin;
         entry.rightMin = sp.rightMin;
+        var curS = st.curSide === '오른쪽' ? '오른쪽' : '왼쪽';
+        var othS = curS === '왼쪽' ? '오른쪽' : '왼쪽';
+        if ((curS === '왼쪽' ? sp.leftMin : sp.rightMin) === 0) {
+          if ((othS === '왼쪽' ? sp.leftMin : sp.rightMin) > 0) entry.lastSide = othS;
+        } else {
+          entry.lastSide = curS;
+        }
       }
     }
     else { entry.ml = Number(act.ml) || qfeedMl; }
