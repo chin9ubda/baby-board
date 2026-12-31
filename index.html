@@ -3402,12 +3402,21 @@
     return kind === 'feed' ? 'i-bottle' : kind === 'sleep' ? 'i-moon' : 'i-diaper';
   }
 
+  function inferLastSide(lm, rm) {
+    var l = (lm != null && lm !== '') ? Number(lm) : null;
+    var r = (rm != null && rm !== '') ? Number(rm) : null;
+    if (l === 0 && r != null && r > 0) return '오른쪽';
+    if (r === 0 && l != null && l > 0) return '왼쪽';
+    return null;
+  }
+
   function lastSideLabel(e) {
     if (!e || e.method !== '모유' || e.side !== '양쪽') return '';
-    if (e.lastSide !== '왼쪽' && e.lastSide !== '오른쪽') return '';
-    var m = e.lastSide === '왼쪽' ? e.leftMin : e.rightMin;
+    var ls = inferLastSide(e.leftMin, e.rightMin) || e.lastSide;
+    if (ls !== '왼쪽' && ls !== '오른쪽') return '';
+    var m = ls === '왼쪽' ? e.leftMin : e.rightMin;
     if (m === 0) return '';
-    return e.lastSide === '왼쪽' ? '마지막 좌' : '마지막 우';
+    return ls === '왼쪽' ? '마지막 좌' : '마지막 우';
   }
 
   // 양쪽 수유인데 왼쪽·오른쪽 분이 함께 저장돼 있으면 '(좌 8 · 우 7)' 꼬리표를 만든다. lastSide 가 있으면 함께 표시.
@@ -3873,6 +3882,13 @@
     }
     var lv = lrVals();
     var has = lrHasInput();
+    if (has) {
+      var autoLs = inferLastSide(lv.left || 0, lv.right || 0);
+      if (autoLs) {
+        sheetLastSide = autoLs;
+        syncLastSideSeg();
+      }
+    }
     var total = has ? ((lv.left || 0) + (lv.right || 0)) : (sheetBaseMin != null ? sheetBaseMin : null);
     var totalEl = $('#fLRTotal'), foot = $('#fLRFoot');
     if (totalEl) totalEl.textContent = String(total != null ? total : 0);
@@ -4292,7 +4308,10 @@
             start: start, end: addMinHM(start, lrTotalMin), min: lrTotalMin, time: start, ml: null, memo: memo
           };
           if (hasLR) { entry.leftMin = lv.left || 0; entry.rightMin = lv.right || 0; }
-          if (sheetLastSide === '왼쪽' || sheetLastSide === '오른쪽') {
+          var inferredLs = hasLR ? inferLastSide(lv.left || 0, lv.right || 0) : null;
+          if (inferredLs) {
+            entry.lastSide = inferredLs;
+          } else if (sheetLastSide === '왼쪽' || sheetLastSide === '오른쪽') {
             var slm = hasLR ? (sheetLastSide === '왼쪽' ? (lv.left || 0) : (lv.right || 0)) : null;
             if (slm !== 0) entry.lastSide = sheetLastSide;
           }
