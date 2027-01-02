@@ -1715,7 +1715,7 @@
             </div>
           </div>
         </div>
-        <label class="field"><span>또는 잔 시간 (분)</span><input id="smin" type="number" inputmode="numeric" min="0" step="5" placeholder="90"></label>
+        <label class="field"><span id="sminLabel">또는 잔 시간 (분)</span><input id="smin" type="number" inputmode="numeric" min="0" step="5" placeholder="90"></label>
       </div>
 
       <div class="fgroup" data-form="diaper" hidden>
@@ -3834,6 +3834,22 @@
     syncTimeCtl('fend');
   }
 
+  function syncSleepMinField() {
+    var smin = $('#smin'), lab = $('#sminLabel');
+    if (!smin) return;
+    var s = $('#sstart').value, e = $('#send').value;
+    if (s && e) {
+      var d = diffMin(s, e);
+      smin.value = d > 0 ? String(d) : '';
+      smin.readOnly = true;
+      if (lab) lab.textContent = '잔 시간 (분) · 자동 계산';
+    } else {
+      smin.readOnly = false;
+      if (lab) lab.textContent = '또는 잔 시간 (분)';
+    }
+    syncTimeCtl('send');
+  }
+
   /* ---------------- 양쪽 수유: 왼쪽·오른쪽 분 입력 ---------------- */
   function feedSideIsBoth() {
     return sheetKind === 'feed' && (segVal('method') || '모유') === '모유' && (segVal('fside') || '왼쪽') === '양쪽';
@@ -3957,6 +3973,7 @@
     } else {
       var tf2 = $('#timeField');
       if (tf2) tf2.hidden = sheetKind === 'sleep';
+      if (sheetKind === 'sleep') syncSleepMinField();
     }
   }
 
@@ -4224,6 +4241,10 @@
   $('#fstart').addEventListener('change', onFeedTimeEdit);
   $('#fend').addEventListener('input', onFeedTimeEdit);
   $('#fend').addEventListener('change', onFeedTimeEdit);
+  $('#sstart').addEventListener('input', syncSleepMinField);
+  $('#sstart').addEventListener('change', syncSleepMinField);
+  $('#send').addEventListener('input', syncSleepMinField);
+  $('#send').addEventListener('change', syncSleepMinField);
   $('#fleft').addEventListener('input', syncLR);
   $('#fleft').addEventListener('change', normalizeLRInput);
   $('#fright').addEventListener('input', syncLR);
@@ -4370,7 +4391,7 @@
           err.hidden = false;
           return;
         }
-        if (smin === null) smin = sd;
+        smin = sd;
       }
       entry = {
         kind: 'sleep', nap: segVal('nap'),
